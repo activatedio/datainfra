@@ -11,6 +11,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"go.uber.org/fx"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 
 	datagorm "github.com/activatedio/datainfra/pkg/data/gorm"
 	"github.com/activatedio/datainfra/pkg/setup"
@@ -314,7 +315,7 @@ func (g *gormSetup) createUser() error {
 	if tx.Error != nil {
 		if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
 			log.Info().Msg("role not found, creating")
-			if err := datagorm.ExecWithSerializationRetry(g.db, fmt.Sprintf("CREATE USER %s WITH PASSWORD '%s'", g.appConfig.Username, g.appConfig.Password)); err != nil {
+			if err := datagorm.ExecWithSerializationRetry(quietDB(g.db), fmt.Sprintf("CREATE USER %s WITH PASSWORD '%s'", g.appConfig.Username, g.appConfig.Password)); err != nil {
 				// The exists-check above is check-then-create: a concurrent
 				// bring-up against the same database target can win the race
 				// between the check and the CREATE. The role existing is the
@@ -334,6 +335,13 @@ func (g *gormSetup) createUser() error {
 
 	return nil
 
+}
+
+// quietDB is db with gorm's SQL logger off, for a statement whose text holds
+// a secret. gorm's logger prints statement text: every statement with SQL
+// logging on, and a slow or failed one with it off.
+func quietDB(db *gorm.DB) *gorm.DB {
+	return db.Session(&gorm.Session{Logger: logger.Discard})
 }
 
 // dropUser removes a database user if it exists, logging the outcome and returning an error if any operation fails.

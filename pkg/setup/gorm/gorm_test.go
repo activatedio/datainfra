@@ -1,15 +1,20 @@
 package gorm_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	stdlog "log"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
+	zlog "github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/require"
+	gormlogger "gorm.io/gorm/logger"
 
 	datagorm "github.com/activatedio/datainfra/pkg/data/gorm"
 	"github.com/activatedio/datainfra/pkg/setup"
@@ -263,5 +268,52 @@ func TestSetup_SchemaPerApp(t *testing.T) {
 	}
 	if s, err := sdb.DB(); err == nil {
 		_ = s.Close()
+	}
+}
+
+// A setup that creates the app user logs neither password, through zerolog
+// or through gorm's own SQL logger, even with SQL logging on and gorm's
+// logger at its most verbose.
+func TestSetup_LogsNoPassword(t *testing.T) {
+	r := require.New(t)
+	ctx := context.Background()
+	owner := ownerFromEnv()
+	if db, err := datagorm.NewDB(&owner); err != nil {
+		t.Skipf("no postgres: %v", err)
+	} else if sdb, _ := db.DB(); sdb.Ping() != nil {
+		t.Skip("no postgres")
+	}
+
+	sink := &bytes.Buffer{}
+	previousLogger, previousGorm := zlog.Logger, gormlogger.Default
+	zlog.Logger = zerolog.New(sink).Level(zerolog.TraceLevel)
+	gormlogger.Default = gormlogger.New(stdlog.New(sink, "", 0), gormlogger.Config{LogLevel: gormlogger.Info})
+	t.Cleanup(func() { zlog.Logger, gormlogger.Default = previousLogger, previousGorm })
+
+	const password = "never-logged-password"
+	name := fmt.Sprintf("logguard_%d", time.Now().UnixNano())
+	app := &datagorm.Config{Dialect: "postgres", Host: owner.Host, Port: owner.Port,
+		Username: name, Password: password, Name: name, EnableSQLLogging: true}
+	ownerConfig := owner
+	ownerConfig.EnableSQLLogging = true
+	s := gorm.NewSetup(gorm.SetupParams{OwnerConfig: &gorm.OwnerGormConfig{Config: ownerConfig}, AppConfig: app})
+	defer func() { r.NoError(s.Teardown(ctx)) }()
+
+	r.NoError(s.Setup(ctx, setup.Params{}))
+
+	adb, err := datagorm.NewDB(app)
+	r.NoError(err)
+	var user string
+	r.NoError(adb.Raw("SELECT current_user").Scan(&user).Error, "the app signs in with its password")
+	r.Equal(name, user)
+	if sdb, err := adb.DB(); err == nil {
+		_ = sdb.Close()
+	}
+
+	logged := sink.String()
+	r.Contains(logged, "CREATE DATABASE", "gorm's logger must have been captured, or this test proves nothing")
+	r.NotContains(logged, password, "the app's password reached the log")
+	if owner.Password != "" {
+		r.NotContains(logged, owner.Password, "the owner's password reached the log")
 	}
 }
