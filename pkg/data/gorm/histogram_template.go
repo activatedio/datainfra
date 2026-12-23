@@ -100,6 +100,17 @@ func (c *histogramTemplateImpl[E, I]) SearchHistogram(
 	if err != nil {
 		return nil, err
 	}
+
+	if zone, field, ok := zonedCalendar(resolved, spec.Location); ok {
+		return c.zonedHistogram(db, inner, spec, resolved, zone, field, intervalSQL)
+	}
+	return c.utcHistogram(db, inner, spec, resolved, truncExpr, intervalSQL)
+}
+
+// utcHistogram is the bucket query on UTC's calendar, and on fixed widths.
+func (c *histogramTemplateImpl[E, I]) utcHistogram(db *gorm.DB, inner *gorm.DB, spec *data.HistogramSpec,
+	resolved data.HistogramInterval, truncExpr, intervalSQL string) (*data.HistogramResult, error) {
+
 	inner = inner.Select(fmt.Sprintf("%s AS bucket_key", truncExpr))
 
 	// generate_series anchors at the truncated lower bound so bucket
@@ -116,7 +127,11 @@ func (c *histogramTemplateImpl[E, I]) SearchHistogram(
 	if err := db.Raw(sql, spec.Min, spec.Max, intervalSQL, inner).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
+	return histogramResult(resolved, rows), nil
+}
 
+// histogramResult is rows as buckets keyed in UTC.
+func histogramResult(resolved data.HistogramInterval, rows []histogramRow) *data.HistogramResult {
 	buckets := make([]*data.HistogramBucket, len(rows))
 	for i, r := range rows {
 		buckets[i] = &data.HistogramBucket{Key: r.Bucket.UTC(), Count: r.Count}
@@ -124,7 +139,63 @@ func (c *histogramTemplateImpl[E, I]) SearchHistogram(
 	return &data.HistogramResult{
 		ResolvedInterval: resolved,
 		Buckets:          buckets,
-	}, nil
+	}
+}
+
+// zonedCalendar says whether a histogram's buckets are cut on a zone's
+// calendar rather than UTC's: a Day, Week or Month interval with a zone
+// other than UTC. It returns the zone's name and the date_trunc field.
+func zonedCalendar(ri data.HistogramInterval, loc *time.Location) (zone, field string, ok bool) {
+	if loc == nil || loc == time.UTC || loc.String() == "UTC" {
+		return "", "", false
+	}
+	switch ri.Unit {
+	case data.HistogramIntervalDay:
+		field = "day"
+	case data.HistogramIntervalWeek:
+		field = "week"
+	case data.HistogramIntervalMonth:
+		field = "month"
+	default:
+		return "", "", false
+	}
+	return loc.String(), field, true
+}
+
+// zonedHistogramSQL is the bucket query on a zone's calendar. Rows and the
+// series of bucket starts are both taken to the zone's wall-clock time
+// (timestamptz AT TIME ZONE zone is a plain timestamp), truncated and
+// stepped there, so a step of one day is one calendar day even across a
+// DST change; each bucket start is then taken back to an instant. The
+// zone's name is a bound parameter at every use, never spliced in.
+//
+// Arguments, in order: Min, zone, Max, zone, the interval, zone, the rows'
+// subquery.
+func zonedHistogramSQL(field string) string {
+	return fmt.Sprintf("WITH buckets AS (SELECT generate_series("+
+		"date_trunc('%s', ?::timestamptz AT TIME ZONE ?), ?::timestamptz AT TIME ZONE ?, ?::interval) AS bucket) "+
+		"SELECT b.bucket AT TIME ZONE ? AS bucket, COUNT(e.bucket_key) AS count "+
+		"FROM buckets b LEFT JOIN (?) AS e ON e.bucket_key = b.bucket "+
+		"GROUP BY b.bucket ORDER BY b.bucket", field)
+}
+
+// zonedBucketExpr is a row's bucket on a zone's calendar, in that zone's
+// wall-clock time; its one argument is the zone.
+func zonedBucketExpr(field, column string) string {
+	return fmt.Sprintf("date_trunc('%s', %s AT TIME ZONE ?)", field, column)
+}
+
+func (c *histogramTemplateImpl[E, I]) zonedHistogram(db *gorm.DB, inner *gorm.DB, spec *data.HistogramSpec,
+	resolved data.HistogramInterval, zone, field, intervalSQL string) (*data.HistogramResult, error) {
+
+	inner = inner.Select(zonedBucketExpr(field, c.dateColumn)+" AS bucket_key", zone)
+
+	var rows []histogramRow
+	if err := db.Raw(zonedHistogramSQL(field), spec.Min, zone, spec.Max, zone, intervalSQL, zone, inner).
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	return histogramResult(resolved, rows), nil
 }
 
 // applyCriteria runs every criterion through its predicate binding,

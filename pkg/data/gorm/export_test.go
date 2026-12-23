@@ -1,6 +1,10 @@
 package gorm
 
-import "github.com/activatedio/datainfra/pkg/data"
+import (
+	"time"
+
+	"github.com/activatedio/datainfra/pkg/data"
+)
 
 // TestablePostgresBucketSpec exposes the unexported postgresBucketSpec
 // helper to external (_test) packages. The helper has no dependency on
@@ -15,3 +19,14 @@ func TestablePostgresBucketSpec(ri data.HistogramInterval, column string) (strin
 func TestablePostgresAlignExpr(ri data.HistogramInterval, placeholder string) string {
 	return postgresAlignExpr(ri, placeholder)
 }
+
+// TestableZonedCalendar, TestableZonedHistogramSQL and
+// TestableZonedBucketExpr expose the zone-calendar helpers for the same
+// reason.
+func TestableZonedCalendar(ri data.HistogramInterval, loc *time.Location) (string, string, bool) {
+	return zonedCalendar(ri, loc)
+}
+
+func TestableZonedHistogramSQL(field string) string { return zonedHistogramSQL(field) }
+
+func TestableZonedBucketExpr(field, column string) string { return zonedBucketExpr(field, column) }

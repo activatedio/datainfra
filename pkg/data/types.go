@@ -135,10 +135,17 @@ type HistogramInterval struct {
 // HistogramSpec is the request payload for a date-histogram aggregation.
 // Min and Max bound the window inclusively; the backend returns one
 // bucket per Interval slice across [Min, Max], including empty buckets.
+//
+// Location is the time zone whose calendar cuts Day, Week and Month
+// buckets: each bucket starts at that zone's midnight (DST included), and
+// its Key is that instant. Nil, or UTC, cuts at UTC midnight. Minute and
+// Hour buckets ignore it. The zone's name is passed to the database, so a
+// caller loads it with time.LoadLocation and never passes time.Local.
 type HistogramSpec struct {
 	Interval HistogramInterval
 	Min      time.Time
 	Max      time.Time
+	Location *time.Location
 }
 
 // HistogramBucket is a single time-slice count.
