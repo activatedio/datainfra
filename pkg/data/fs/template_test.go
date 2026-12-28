@@ -3,7 +3,9 @@ package fs_test
 import (
 	"io"
 	"io/fs"
+	"os"
 	"testing"
+	"testing/fstest"
 	"text/template"
 
 	"github.com/stretchr/testify/assert"
@@ -98,6 +100,44 @@ func TestTemplateFS(t *testing.T) {
 
 			opts := v.arrange()
 			v.assert(corefs.TemplateFS(opts...))
+		})
+	}
+}
+
+// The rendered files used to go to a temporary directory that nothing removed: one was left behind by every call.
+func TestTemplateFS_LeavesNothingOnDisk(t *testing.T) {
+
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+
+	got, err := corefs.TemplateFS(
+		corefs.WithSource(subdirs1.Files),
+		corefs.WithSymbolSource(subdirs1.SymbolSources()),
+		corefs.WithFuncs(func(syms symbols.Symbols) template.FuncMap {
+			return template.FuncMap{"symbolString": syms.MustGetString}
+		}),
+	)
+	require.NoError(t, err)
+
+	// A well-behaved fs.FS: open, read, list, glob, stat and sub all agree.
+	require.NoError(t, fstest.TestFS(got, "a/aa.txt", "a/ab.txt", "b/ba.txt", "b/bb.txt"))
+
+	left, err := os.ReadDir(tmp)
+	require.NoError(t, err)
+	assert.Empty(t, left)
+}
+
+func TestTemplateFS_Errors(t *testing.T) {
+
+	cases := map[string]string{
+		"does not parse":   "{{ .A ",
+		"does not execute": "{{ template \"missing\" }}",
+	}
+
+	for k, v := range cases {
+		t.Run(k, func(t *testing.T) {
+			_, err := corefs.TemplateFS(corefs.WithSource(fstest.MapFS{"a.txt": {Data: []byte(v)}}))
+			require.Error(t, err)
 		})
 	}
 }

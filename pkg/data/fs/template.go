@@ -1,10 +1,11 @@
 package fs
 
 import (
+	"bytes"
 	"fmt"
 	"io/fs"
-	"os"
 	"path"
+	"testing/fstest"
 	"text/template"
 
 	"github.com/activatedio/datainfra/pkg/symbols"
@@ -54,13 +55,11 @@ type source interface {
 	ReadFile(name string) ([]byte, error)
 }
 
-// TemplateFS creates a virtual filesystem by processing template files and directories based on provided options.
-// It allows customization via TemplateOptions to configure the source, symbols, and data for template rendering.
+// TemplateFS renders the source's template files, keeping their directory layout, and returns the result as a
+// read-only filesystem. The rendered files are held in memory: nothing is written to disk, so there is nothing
+// for the caller to clean up. Customize it with TemplateOptions for the source, symbols, functions and data.
 func TemplateFS(opts ...TemplateOption) (fs.FS, error) {
-	const (
-		defaultRootDir = "."
-		tempDirPrefix  = "templatefs"
-	)
+	const rootDir = "."
 
 	// Set up default options with a meaningful initial state
 	o := &TemplateOptions{
@@ -70,80 +69,60 @@ func TemplateFS(opts ...TemplateOption) (fs.FS, error) {
 		applyOpt(o)
 	}
 
-	// Read the root directory contents from the source
-	rootDir := defaultRootDir
-	entries, err := o.source.ReadDir(rootDir)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read root directory '%s': %w", rootDir, err)
-	}
-
-	// Create a temporary directory for building the virtual filesystem
-	tempDir, err := os.MkdirTemp("", tempDirPrefix)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create temporary directory: %w", err)
-	}
-
-	// Process the directory into the temporary filesystem
-	if err := processDir(rootDir, o, entries, tempDir); err != nil {
+	target := fstest.MapFS{}
+	if err := processDir(rootDir, o, target); err != nil {
 		return nil, fmt.Errorf("failed to process root directory '%s': %w", rootDir, err)
 	}
 
-	// Return the generated virtual filesystem
-	return os.DirFS(tempDir), nil
+	return target, nil
 }
 
-func processDir(dir string, o *TemplateOptions, entries []fs.DirEntry, target string) error {
+func processDir(dir string, o *TemplateOptions, target fstest.MapFS) error {
+
+	entries, err := o.source.ReadDir(dir)
+	if err != nil {
+		return err
+	}
 
 	for _, e := range entries {
 		name := path.Join(dir, e.Name())
-		targetName := path.Join(target, e.Name())
 		if e.IsDir() {
-			err := os.Mkdir(targetName, 0750)
-			if err != nil {
+			// An entry of its own, so that an empty directory is kept.
+			target[name] = &fstest.MapFile{Mode: fs.ModeDir | 0750}
+			if err := processDir(name, o, target); err != nil {
 				return err
 			}
-			_entries, err := o.source.ReadDir(name)
-			if err != nil {
-				return err
-			}
-			err = processDir(name, o, _entries, targetName)
-			if err != nil {
-				return err
-			}
-		} else {
-			err := processTemplate(name, o, targetName)
-			if err != nil {
-				return err
-			}
+			continue
 		}
+		b, err := processTemplate(name, o)
+		if err != nil {
+			return err
+		}
+		target[name] = &fstest.MapFile{Data: b, Mode: 0640}
 	}
 
 	return nil
 }
 
-func processTemplate(name string, o *TemplateOptions, target string) error {
+func processTemplate(name string, o *TemplateOptions) ([]byte, error) {
 
 	b, err := o.source.ReadFile(name)
-
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	var t *template.Template
-	t = template.New("file")
+	t := template.New("file")
 	if o.funcs != nil {
 		t = t.Funcs(o.funcs(o.symbols))
 	}
 	t, err = t.Parse(string(b))
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	var f *os.File
-	f, err = os.Create(target) //nolint:gosec // okay to create file from variable
-	if err != nil {
-		return err
+	var out bytes.Buffer
+	if err := t.Execute(&out, o.data); err != nil {
+		return nil, err
 	}
-
-	return t.Execute(f, o.data)
+	return out.Bytes(), nil
 }
