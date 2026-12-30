@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
-	"crypto/md5" //nolint:gosec // the server's own form
+	"crypto/md5"
 	"crypto/pbkdf2"
 	"crypto/sha256"
 	"encoding/base64"
@@ -30,7 +30,7 @@ import (
 // that lets everybody in without asking has it as well.
 func isStored(stored, user, password string) bool {
 	if hash, ok := strings.CutPrefix(stored, "md5"); ok {
-		return hash == fmt.Sprintf("%x", md5.Sum([]byte(password+user))) //nolint:gosec // the server's own form
+		return hash == fmt.Sprintf("%x", md5.Sum([]byte(password+user)))
 	}
 	var rounds int
 	parts := strings.Split(stored, "$")
