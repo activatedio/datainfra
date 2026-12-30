@@ -11,7 +11,6 @@ import (
 	"github.com/rs/zerolog/log"
 	"go.uber.org/fx"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 
 	datagorm "github.com/activatedio/datainfra/pkg/data/gorm"
 	"github.com/activatedio/datainfra/pkg/setup"
@@ -82,7 +81,7 @@ func (g *gormSetup) ensureSchema() error {
 	}
 	// Owned by the app's role, so it may create and alter its own tables
 	// without grants; an owner connecting as the app owns it either way.
-	err = datagorm.ExecWithSerializationRetry(db, fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s AUTHORIZATION %s", schema, g.appConfig.Username))
+	err = datagorm.ExecWithSerializationRetry(db, fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s AUTHORIZATION %s", identifier(schema), identifier(g.appConfig.Username)))
 	if err != nil && !datagorm.IsDuplicateObject(err) {
 		return err
 	}
@@ -156,7 +155,7 @@ func (g *gormSetup) Setup(_ context.Context, params setup.Params) error {
 
 	switch g.ownerConfig.Dialect {
 	case "postgres":
-		err = g.setupPostgres(params)
+		err = g.setupPostgres(params) //nolint:contextcheck // no step of it takes one
 	case "sqlite":
 		log.Info().Msg("no need to setup sqlite")
 		return nil
@@ -315,7 +314,7 @@ func (g *gormSetup) createUser() error {
 	if tx.Error != nil {
 		if errors.Is(tx.Error, gorm.ErrRecordNotFound) {
 			log.Info().Msg("role not found, creating")
-			if err := datagorm.ExecWithSerializationRetry(quietDB(g.db), fmt.Sprintf("CREATE USER %s WITH PASSWORD '%s'", g.appConfig.Username, g.appConfig.Password)); err != nil {
+			if err := createRole(g.db, g.appConfig.Username, g.appConfig.Password); err != nil {
 				// The exists-check above is check-then-create: a concurrent
 				// bring-up against the same database target can win the race
 				// between the check and the CREATE. The role existing is the
@@ -337,13 +336,6 @@ func (g *gormSetup) createUser() error {
 
 }
 
-// quietDB is db with gorm's SQL logger off, for a statement whose text holds
-// a secret. gorm's logger prints statement text: every statement with SQL
-// logging on, and a slow or failed one with it off.
-func quietDB(db *gorm.DB) *gorm.DB {
-	return db.Session(&gorm.Session{Logger: logger.Discard})
-}
-
 // dropUser removes a database user if it exists, logging the outcome and returning an error if any operation fails.
 func (g *gormSetup) dropUser() error {
 
@@ -358,7 +350,7 @@ func (g *gormSetup) dropUser() error {
 		}
 		return tx.Error
 	}
-	if err := datagorm.ExecWithSerializationRetry(g.db, fmt.Sprintf("DROP USER %s", g.appConfig.Username)); err != nil {
+	if err := datagorm.ExecWithSerializationRetry(g.db, fmt.Sprintf("DROP USER %s", identifier(g.appConfig.Username))); err != nil {
 		return err
 	}
 	log.Info().Msg("dropped role")
@@ -434,7 +426,7 @@ func (g *gormSetup) createDatabase() error {
 	for attempt := 1; attempt <= databaseDDLAttempts; attempt++ {
 
 		err = g.withDatabaseDDLLock(func() error {
-			return datagorm.ExecWithSerializationRetry(g.db, fmt.Sprintf("CREATE DATABASE %s", g.appConfig.Name))
+			return datagorm.ExecWithSerializationRetry(g.db, fmt.Sprintf("CREATE DATABASE %s", identifier(g.appConfig.Name)))
 		})
 
 		if err == nil {
@@ -507,10 +499,10 @@ func (g *gormSetup) dropDatabase() error {
 			// Terminate inside the lock and immediately before the drop:
 			// re-run per attempt because a client that reconnected between
 			// attempts would otherwise hold the drop off indefinitely.
-			if tx := g.db.Exec(fmt.Sprintf("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '%s' AND leader_pid IS NULL", g.appConfig.Name)); tx.Error != nil {
+			if tx := g.db.Exec("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ? AND leader_pid IS NULL", g.appConfig.Name); tx.Error != nil {
 				return tx.Error
 			}
-			return datagorm.ExecWithSerializationRetry(g.db, fmt.Sprintf("DROP DATABASE %s", g.appConfig.Name))
+			return datagorm.ExecWithSerializationRetry(g.db, fmt.Sprintf("DROP DATABASE %s", identifier(g.appConfig.Name)))
 		})
 
 		if err == nil {
@@ -549,7 +541,7 @@ func (g *gormSetup) dropDatabase() error {
 func (g *gormSetup) grantAllToDatabase() error {
 
 	log.Info().Msg("granting all on database")
-	return datagorm.ExecWithSerializationRetry(g.db, fmt.Sprintf("GRANT ALL PRIVILEGES ON DATABASE %s TO  %s", g.appConfig.Name, g.appConfig.Username))
+	return datagorm.ExecWithSerializationRetry(g.db, fmt.Sprintf("GRANT ALL PRIVILEGES ON DATABASE %s TO %s", identifier(g.appConfig.Name), identifier(g.appConfig.Username)))
 
 }
 
@@ -564,6 +556,8 @@ func (g *gormSetup) grantAllToSchema() error {
 		Username:         g.ownerConfig.Username,
 		Password:         g.ownerConfig.Password,
 		Name:             g.appConfig.Name,
+		SSLMode:          g.ownerConfig.SSLMode,
+		SSLRootCert:      g.ownerConfig.SSLRootCert,
 		EnableSQLLogging: true,
 	})
 
@@ -572,10 +566,11 @@ func (g *gormSetup) grantAllToSchema() error {
 	}
 
 	// TODO - for now we do this, eventually we want something more granular
+	user := identifier(g.appConfig.Username)
 	stmts := []string{
-		fmt.Sprintf("GRANT USAGE ON SCHEMA public TO %s", g.appConfig.Username),
-		fmt.Sprintf("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL PRIVILEGES ON TABLES TO %s", g.appConfig.Username),
-		fmt.Sprintf("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL PRIVILEGES ON SEQUENCES TO %s", g.appConfig.Username),
+		fmt.Sprintf("GRANT USAGE ON SCHEMA public TO %s", user),
+		fmt.Sprintf("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL PRIVILEGES ON TABLES TO %s", user),
+		fmt.Sprintf("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL PRIVILEGES ON SEQUENCES TO %s", user),
 	}
 
 	for _, stmt := range stmts {

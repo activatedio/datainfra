@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/glebarez/sqlite"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -28,22 +31,41 @@ const (
 	DialectSqlite = "sqlite"
 )
 
-// NewDB creates and configures a new Gorm database instance based on the provided DBConfig.
 // postgresDSN renders the libpq keyword DSN, with TLS settings only when
-// configured so the driver defaults hold otherwise.
+// configured so the driver defaults hold otherwise. Its password is empty:
+// openPostgres sets the real one.
 func postgresDSN(config *Config) string {
-	dsn := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s",
-		config.Host, config.Port, config.Username, config.Password, config.Name)
+	dsn := fmt.Sprintf("host=%s port=%d user=%s password='' dbname=%s",
+		dsnValue(config.Host), config.Port, dsnValue(config.Username), dsnValue(config.Name))
 	if config.SSLMode != "" {
-		dsn += " sslmode=" + config.SSLMode
+		dsn += " sslmode=" + dsnValue(config.SSLMode)
 	}
 	if config.SSLRootCert != "" {
-		dsn += " sslrootcert=" + config.SSLRootCert
+		dsn += " sslrootcert=" + dsnValue(config.SSLRootCert)
 	}
 	if config.Schema != "" {
 		dsn += " search_path=" + config.Schema
 	}
 	return dsn
+}
+
+var dsnEscapes = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+
+// dsnValue quotes a value of a keyword DSN, so that it may hold any character.
+func dsnValue(v string) string { return "'" + dsnEscapes.Replace(v) + "'" }
+
+// openPostgres returns the pool for config, which connects on first use. The
+// password is set on the parsed settings and is never part of a DSN: it may
+// hold any character, and the error about a DSN that doesn't parse quotes it.
+func openPostgres(config *Config) (*sql.DB, error) {
+	settings, err := pgx.ParseConfig(postgresDSN(config))
+	if err != nil {
+		return nil, err
+	}
+	if config.Password != "" {
+		settings.Password = config.Password
+	}
+	return stdlib.OpenDB(*settings), nil
 }
 
 var schemaName = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
@@ -68,9 +90,11 @@ func NewDB(config *Config) (*gorm.DB, error) {
 		if err := ValidateSchema(config.Schema); err != nil {
 			return nil, err
 		}
-		dialector = postgres.New(postgres.Config{
-			DSN: postgresDSN(config),
-		})
+		conn, err := openPostgres(config)
+		if err != nil {
+			return nil, err
+		}
+		dialector = postgres.New(postgres.Config{Conn: conn})
 	case DialectSqlite:
 		dialector = sqlite.Open(fmt.Sprintf("%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)", config.Name))
 	default:
