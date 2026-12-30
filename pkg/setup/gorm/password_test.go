@@ -3,6 +3,11 @@ package gorm_test
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/md5" //nolint:gosec // the server's own form
+	"crypto/pbkdf2"
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	stdlog "log"
 	"strings"
@@ -20,6 +25,36 @@ import (
 	"github.com/activatedio/datainfra/pkg/setup"
 	"github.com/activatedio/datainfra/pkg/setup/gorm"
 )
+
+// isStored says whether stored is what a server keeps for user's password: one
+// that lets everybody in without asking has it as well.
+func isStored(stored, user, password string) bool {
+	if hash, ok := strings.CutPrefix(stored, "md5"); ok {
+		return hash == fmt.Sprintf("%x", md5.Sum([]byte(password+user))) //nolint:gosec // the server's own form
+	}
+	var rounds int
+	parts := strings.Split(stored, "$")
+	if len(parts) != 3 || parts[0] != "SCRAM-SHA-256" {
+		return false
+	}
+	count, salt64, _ := strings.Cut(parts[1], ":")
+	if _, err := fmt.Sscan(count, &rounds); err != nil {
+		return false
+	}
+	salt, err := base64.StdEncoding.DecodeString(salt64)
+	if err != nil {
+		return false
+	}
+	salted, err := pbkdf2.Key(sha256.New, password, salt, rounds, sha256.Size)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, salted)
+	mac.Write([]byte("Client Key"))
+	key := sha256.Sum256(mac.Sum(nil))
+	want, _, _ := strings.Cut(parts[2], ":")
+	return base64.StdEncoding.EncodeToString(key[:]) == want
+}
 
 // Setup accepts any character in a password and in a name: the app then signs
 // in with that password and with no other, and the password is in no output
@@ -76,6 +111,11 @@ func TestSetup_AnyPassword(t *testing.T) {
 		return user, db.Raw("SELECT current_user").Scan(&user).Error
 	}
 
+	stranger := owner
+	stranger.Password += "x"
+	_, err = signIn(stranger)
+	asks := err != nil // a local Yugabyte may let everybody in
+
 	for k, v := range cases {
 		t.Run(k, func(t *testing.T) {
 			sink.Reset()
@@ -92,11 +132,17 @@ func TestSetup_AnyPassword(t *testing.T) {
 			user, err := signIn(app)
 			require.NoError(t, err)
 			assert.Equal(t, name, user)
-			wrong := app
-			wrong.Password += "x"
-			_, err = signIn(wrong)
-			require.Error(t, err, "the server asks for the password")
-			assert.NotContains(t, err.Error(), secret)
+			var stored string
+			require.NoError(t, db.Raw("SELECT rolpassword FROM pg_authid WHERE rolname = ?", name).Scan(&stored).Error)
+			assert.True(t, isStored(stored, name, v.password), "the server has another password")
+			assert.False(t, isStored(stored, name, v.password+"x"))
+			if asks {
+				wrong := app
+				wrong.Password += "x"
+				_, err = signIn(wrong)
+				require.Error(t, err, "the server asks for the password")
+				assert.NotContains(t, err.Error(), secret)
+			}
 
 			// The app's role may create no other.
 			second := app
